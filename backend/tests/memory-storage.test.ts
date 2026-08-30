@@ -117,6 +117,16 @@ test('getInvoiceById returns undefined for a missing id', () => {
   assert.equal(memoryStorage.getInvoiceById('does-not-exist'), undefined);
 });
 
+test('createInvoice then getInvoiceByMemo returns same id', () => {
+  const memo = nextMemo('memo-lookup');
+  const created = memoryStorage.createInvoice(buildSeed({ memo }));
+
+  const fetched = memoryStorage.getInvoiceByMemo(memo);
+
+  assert.ok(fetched, 'invoice should be found by memo');
+  assert.equal(fetched!.id, created.id, 'id from memo lookup must match the created invoice id');
+});
+
 test('storage is reset between tests (clear() isolation sanity)', () => {
   // This test deliberately does not create anything; if beforeEach stops
   // clearing the singleton, this will fail loudly instead of polluting other tests.
@@ -179,3 +189,79 @@ test('InvoiceMemoryService.getInvoicesBySeller scopes by seller through storage'
     'service-level seller A list is scoped to seller A only',
   );
 });
+
+test('#469 seller-scoped invoice list returns only that seller rows (two distinct sellers)', () => {
+  // Two distinct seller public keys.
+  const sellerAInvoices = [
+    memoryStorage.createInvoice(buildSeed({ sellerPublicKey: SELLER_A, memo: nextMemo('469-A'), amount: 10 })),
+    memoryStorage.createInvoice(buildSeed({ sellerPublicKey: SELLER_A, memo: nextMemo('469-A'), amount: 20 })),
+  ];
+  const sellerBInvoices = [
+    memoryStorage.createInvoice(buildSeed({ sellerPublicKey: SELLER_B, memo: nextMemo('469-B'), amount: 30 })),
+  ];
+
+  const all = memoryStorage.getAllInvoices();
+  assert.equal(all.length, 3, 'storage holds all three invoices before seller filter');
+
+  // Filter by sellerPublicKey exactly as the service does.
+  const sellerAList = all.filter((inv) => inv.sellerPublicKey === SELLER_A);
+  const sellerBList = all.filter((inv) => inv.sellerPublicKey === SELLER_B);
+
+  assert.equal(sellerAList.length, 2, 'seller A list contains only seller A rows');
+  assert.equal(sellerBList.length, 1, 'seller B list contains only seller B rows');
+
+  assert.deepEqual(
+    sellerAList.map((inv) => inv.id).sort(),
+    sellerAInvoices.map((inv) => inv.id).sort(),
+    'every seller A row belongs to seller A',
+  );
+  assert.ok(
+    sellerBList.every((inv) => inv.sellerPublicKey === SELLER_B),
+    'every seller B row belongs to seller B',
+  );
+  assert.equal(
+    sellerAList.find((inv) => inv.sellerPublicKey === SELLER_B),
+    undefined,
+    'no cross-leak between seller A and seller B listings',
+  );
+});
+test('markExpiredInvoices transitions past-dated PENDING invoices to EXPIRED', () => {
+  const pastDate = new Date(Date.now() - 24 * 60 * 60 * 1000); // yesterday
+  const futureDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days from now
+
+  // PENDING invoice with expiresAt in the past — should be marked EXPIRED
+  const expiredCandidate = memoryStorage.createInvoice(
+    buildSeed({ memo: nextMemo('expire'), expiresAt: pastDate }),
+  );
+  assert.equal(expiredCandidate.status, 'PENDING', 'starts as PENDING');
+
+  // PENDING invoice with expiresAt in the future — should remain PENDING
+  const futureInvoice = memoryStorage.createInvoice(
+    buildSeed({ memo: nextMemo('future'), expiresAt: futureDate }),
+  );
+  assert.equal(futureInvoice.status, 'PENDING', 'future invoice starts as PENDING');
+
+  // PAID invoice — should be untouched
+  const paidInvoice = memoryStorage.createInvoice(
+    buildSeed({ memo: nextMemo('paid') }),
+  );
+  memoryStorage.markAsPaid(paidInvoice.id, 'tx-hash-001', 'G' + 'P'.repeat(55));
+  const paidFetched = memoryStorage.getInvoiceById(paidInvoice.id);
+  assert.equal(paidFetched?.status, 'PAID', 'starts as PAID');
+
+  const count = memoryStorage.markExpiredInvoices();
+  assert.equal(count, 1, 'exactly one invoice should be expired');
+
+  // Past-dated PENDING → EXPIRED
+  const refreshedExpired = memoryStorage.getInvoiceById(expiredCandidate.id);
+  assert.equal(refreshedExpired?.status, 'EXPIRED', 'past-dated PENDING invoice becomes EXPIRED');
+
+  // Future PENDING → unchanged
+  const refreshedFuture = memoryStorage.getInvoiceById(futureInvoice.id);
+  assert.equal(refreshedFuture?.status, 'PENDING', 'future PENDING invoice stays PENDING');
+
+  // PAID → untouched
+  const refreshedPaid = memoryStorage.getInvoiceById(paidInvoice.id);
+  assert.equal(refreshedPaid?.status, 'PAID', 'PAID invoice is untouched');
+});
+
